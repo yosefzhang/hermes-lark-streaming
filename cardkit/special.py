@@ -33,6 +33,26 @@ _CLARIFY_DICT_FIELD_PRIORITY = (
 
 _CLARIFY_MAX_CHOICE_LEN = 80
 
+
+def _apply_width_mode(card: dict[str, Any], width_mode: Any) -> None:
+    """注入卡片宽度（与 build_streaming_card_v2 同一契约）.
+
+    像素值走官方 ``config.width``，其余走 Card 2.0 ``config.width_mode``；
+    ``default``/空/非法值零注入（飞书按 600px 渲染，v1 行为不变）。
+
+    背景（2026-11-17 用户验收「宽度一会好一会坏」）：静态卡（oneshot/cron）
+    此前从未写 width_mode，而流式回合卡写了 —— 于是纯文本回合（无工具进度
+    帧 → 走一次性静态卡）宽度回落 600px，有工具的回合是 fill，观感时好时坏。
+    """
+    if isinstance(width_mode, bool):  # bool 是 int 子类，非配置意图
+        return
+    if isinstance(width_mode, int):
+        card["config"]["width"] = width_mode
+        return
+    val = str(width_mode or "").strip()
+    if val and val != "default":
+        card["config"]["width_mode"] = val
+
 def _normalize_choice(choice: Any) -> str:
     """Normalize clarify choice to readable string. Handles: plain string,
     dict-repr string (parsed via ast.literal_eval), real dict. Never raises."""
@@ -142,7 +162,14 @@ def _cron_title_row(title: str) -> dict[str, Any]:
     }
 
 
-def build_cron_card(content: str, *, title: str = "", job_id: str = "") -> dict[str, Any]:
+def build_cron_card(
+    content: str,
+    *,
+    title: str = "",
+    job_id: str = "",
+    width_mode: Any = "default",
+    footer_elements: list[dict] | None = None,
+) -> dict[str, Any]:
     """Cron 推送用的静态卡片 — schema 2.0，markdown 内容.
 
     v2.0.14 扩展（向后兼容）：``title`` 非空时在正文前插入标题行
@@ -150,6 +177,9 @@ def build_cron_card(content: str, *, title: str = "", job_id: str = "") -> dict[
     末尾追加灰色 notation 页脚行（_build_notice_row 同构）——溯源信息
     （原包装头的 ``(job_id: ...)`` 行）从正文上移到页脚，正文不再重复。
     缺省参数下与 V1 行为逐字节一致（既有测试冻结该契约）。
+
+    v2.2.0 补丁（2026-11-17）：``width_mode`` / ``footer_elements`` —— 静态卡与
+    流式回合卡观感对齐（宽度与页脚此前只有流式卡有，见 _apply_width_mode）。
 
     UX-3b（审计，2026-11-09）：正文块数上限 ``_CRON_MAX_CHUNKS``（10 块 ≈24K
     字符）——超大 cron 产物此前无限切块，必然产出元素/体积双超限的拒收卡；
@@ -192,6 +222,10 @@ def build_cron_card(content: str, *, title: str = "", job_id: str = "") -> dict[
         card["body"]["elements"].append(
             _build_notice_row("time_outlined", f"Cronjob · job_id: {job_id.strip()}")
         )
+    # v2.2.0 补丁：静态卡的宽度/页脚与流式回合卡对齐（此前只有流式卡有）。
+    _apply_width_mode(card, width_mode)
+    if footer_elements:
+        card["body"]["elements"].extend(footer_elements)
     # v1.7.0 (R4-10, E2E T7 铁证): body.elements=[] 被飞书 Card 2.0 直接拒绝
     # （230099/200621 "parse card json err"）。空内容的 cron 推送以前必产生
     # 一张非法卡 + 一次必败 API + 静默降级纯文本。单个空格 markdown 与
@@ -200,9 +234,22 @@ def build_cron_card(content: str, *, title: str = "", job_id: str = "") -> dict[
         card["body"]["elements"].append({"tag": "markdown", "content": " "})
     return card
 
-def build_gateway_card(content: str, *, category: str = "", status_label: str = "", status_emoji: str = "") -> dict[str, Any]:
+def build_gateway_card(
+    content: str,
+    *,
+    category: str = "",
+    status_label: str = "",
+    status_emoji: str = "",
+    width_mode: Any = "default",
+    footer_elements: list[dict] | None = None,
+) -> dict[str, Any]:
     """Gateway-internal message card — lightweight, static, no streaming. For slash
-    command replies, auth, session, errors. category retained for reaction routing."""
+    command replies, auth, session, errors. category retained for reaction routing.
+
+    v2.2.0 补丁（2026-11-17）：``width_mode`` / ``footer_elements`` —— 纯文本回合与
+    回合外投递走本卡时，宽度与页脚与流式回合卡保持一致（此前固定 600px 且无
+    footer，与流式卡观感割裂，用户验收「宽度一会好一会坏」）。
+    """
     elements: list[dict] = []
 
     if status_label and status_emoji:
@@ -232,6 +279,11 @@ def build_gateway_card(content: str, *, category: str = "", status_label: str = 
     summary = content[:120].replace("\n", " ").replace("```", "").strip() if content.strip() else ""
     if summary:
         card["config"]["summary"] = {"content": summary}
+
+    # v2.2.0 补丁：宽度/页脚与流式回合卡对齐（此前静态卡固定 600px 且无 footer）。
+    _apply_width_mode(card, width_mode)
+    if footer_elements:
+        card["body"]["elements"].extend(footer_elements)
 
     # v1.7.0 (R4-10, E2E T7): same empty-body guard as build_cron_card —
     # status-only updates (no status_label, no content) previously produced

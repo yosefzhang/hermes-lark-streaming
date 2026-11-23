@@ -16,6 +16,7 @@ import inspect
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 _logger = logging.getLogger("hermes_lark_streaming")
@@ -130,8 +131,22 @@ def _client_config_for(adapter: Any) -> Any:
 class _CardFactory:
     """按插件配置构建流式卡片 / 终态卡片."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, home_provider: Any = None) -> None:
         self._config = config
+        # home_provider: 返回本适配器所属 profile 的 home（None = 沿用框架解析）。
+        # 出站侧（构卡/定稿）不在 profile runtime scope 内，必须由适配器自己钉住，
+        # 否则 Config 读到 installation root 的 config.yaml（width/footer 全走默认）。
+        self._home_provider = home_provider
+        self._logged_home = False
+
+    def _home(self) -> str | None:
+        if not callable(self._home_provider):
+            return None
+        try:
+            return str(self._home_provider() or "") or None
+        except Exception:  # noqa: BLE001 — 解析失败退回框架默认，绝不阻断构卡
+            _logger.debug("hls: card config home resolution failed", exc_info=True)
+            return None
 
     def _params(self) -> dict[str, Any]:
         cfg = self._config
@@ -143,6 +158,27 @@ class _CardFactory:
             "width_mode": getattr(cfg, "width_mode", "default"),
         }
 
+    def _build(self, **kwargs: Any) -> dict[str, Any]:
+        from ..cardkit.cards import build_streaming_card_v2
+        from ..config.reader import config_home_scope, _get_hermes_config_path
+
+        home = self._home()
+        with config_home_scope(home):
+            params = self._params()
+            params.update(kwargs)
+            if not self._logged_home:
+                self._logged_home = True
+                try:
+                    ambient = str(_get_hermes_config_path())
+                except Exception:  # noqa: BLE001 — 纯诊断日志
+                    ambient = "?"
+                _logger.info(
+                    "hls: card config home=%s path=%s width_mode=%r footer=%s (ambient was %s)",
+                    home or "-", _get_hermes_config_path(), params.get("width_mode"),
+                    getattr(self._config, "footer_fields", None), ambient,
+                )
+            return build_streaming_card_v2(**params)
+
     def streaming(
         self,
         *,
@@ -152,22 +188,15 @@ class _CardFactory:
         status_durations: dict[str, str] | None = None,
         status_times: list[float] | None = None,
     ) -> dict[str, Any]:
-        from ..cardkit.cards import build_streaming_card_v2
-
-        params = self._params()
-        return build_streaming_card_v2(
+        return self._build(
             status_lines=status_lines, answer_text=answer_text, panel_title=panel_title,
-            status_durations=status_durations, status_times=status_times, **params,
+            status_durations=status_durations, status_times=status_times,
         )
 
     def final(self, **_: Any) -> dict[str, Any]:
         # V2 终态不重建卡片（answer 元素由 stream_element 落终值）。
         # 保留工厂位：V2.1 折叠状态区 / footer 时在此扩展。
-        from ..cardkit.cards import build_streaming_card_v2
-
-        params = self._params()
-        params["include_loading_hint"] = False
-        return build_streaming_card_v2(**params)
+        return self._build(include_loading_hint=False)
 
 
 # ── 上下文用量取数（v2.1.3，零 patch）────────────────────────────────────
@@ -252,7 +281,9 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             )
         self._probe_override_surface()
         self._card_config = self._make_config()
-        self._card_factory = _CardFactory(self._card_config)
+        self._card_factory = _CardFactory(
+            self._card_config, home_provider=self._config_home_for_cards,
+        )
         self._card_client: Any = None
         from ..composer.engine import FrameComposer
 
@@ -278,6 +309,53 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         except Exception:
             _logger.debug("feishu-streaming: plugin Config unavailable — defaults in use", exc_info=True)
             return None
+
+    def _config_home_for_cards(self) -> "str | None":
+        """本适配器所属 profile 的 home（构卡读配置时钉死，不依赖 runtime scope）。
+
+        出站/投递侧不在 profile scope 内（hermes core：adapter 的 delivery side
+        "runs after the routed turn scope was reset"），此时 ``get_hermes_home()``
+        回落到 installation root，插件就读到顶层 config.yaml（只有 V1 的
+        ``hermes_lark_streaming`` 节）→ width_mode 静默 default(600px)、footer 走旧字段表。
+        这里用 adapter 自己的 owner profile 反查 home；owner 由
+        ``set_owner_profile`` 在适配器配置阶段注入（multiplex 二级 profile）。
+        """
+        cached = getattr(self, "_hls_config_home", None)
+        if cached:
+            return cached
+        try:
+            from hermes_constants import (
+                get_default_hermes_root, get_hermes_home, profile_name_for_home,
+            )
+        except Exception:  # 非 hermes 环境（单测/独立使用）
+            return None
+        try:
+            ambient = Path(get_hermes_home())
+        except Exception:
+            return None
+        owner = str(getattr(self, "_owner_profile", "") or "").strip()
+        target: Path | None = None
+        if owner and owner != "default":
+            candidate = Path(get_default_hermes_root()) / "profiles" / owner
+            if (candidate / "config.yaml").exists():
+                target = candidate
+        if target is None:
+            named = None
+            try:
+                named = profile_name_for_home(ambient)
+            except Exception:
+                named = None
+            if named and named != "default":
+                target = ambient
+        if target is None:
+            # owner 尚未就位：返回 ambient 但不缓存，等下一轮再定（避免把 root 固化）
+            return str(ambient)
+        self._hls_config_home = str(target)
+        if str(target) != str(ambient):
+            _logger.info(
+                "hls: card config pinned to %s (ambient home %s)", target, ambient,
+            )
+        return self._hls_config_home
 
     def _probe_override_surface(self) -> None:
         """继承面探测：重写点缺失即 fail-fast（跨版本重构的显式暴露）."""
@@ -308,6 +386,46 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         CLI/TUI 等无网关环境为 None → 直接返回 None。
         """
         return usage_from_runner(getattr(self, "gateway_runner", None), chat_id)
+
+    def _oneshot_footer_elements(self, chat_id: str) -> list[dict]:
+        """一次性静态卡的页脚元素（2026-11-17 补丁，与流式回合卡同款字段/风格）.
+
+        静态卡没有回合计时与 composer state，所以 ``elapsed``/``status`` 之外的
+        字段能取多少给多少（model 走会话 override → 网关 config；context 走
+        ``usage_from_runner``）；渲染层对缺值字段逐项静默跳过，不产生空行。
+
+        纯文本回合（无工具进度帧 → 不建流式卡 → 走 oneshot 静态卡）此前完全没有
+        footer，与流式卡割裂；用户 2026-11-17 验收要求补齐。失败一律返回空列表
+        （页脚是装饰性内容，绝不阻断发卡）。
+        """
+        try:
+            from ..cardkit.elements import _build_footer_elements
+            from ..composer.finalize import _resolve_model_name, _resolve_provider_name
+            from ..config import Config
+
+            cfg = self._card_config
+            data: dict[str, Any] = {
+                "model": self._resolve_session_model(chat_id) or _resolve_model_name(),
+                "provider": _resolve_provider_name(),
+            }
+            usage = self._turn_usage(chat_id) or {}
+            data.update({
+                key: value for key, value in usage.items()
+                if value not in (None, 0, "", False)
+            })
+            level = Config().footer_reasoning_level
+            if level:
+                data["reasoning_effort"] = level
+            return _build_footer_elements(
+                data,
+                fields=getattr(cfg, "footer_fields", None),
+                show_label=bool(getattr(cfg, "footer_show_label", False)),
+                style=getattr(cfg, "footer_style", "plain"),
+                agentloop=None,
+            )
+        except Exception:  # noqa: BLE001 — 页脚纯装饰，失败静默
+            _logger.debug("feishu-streaming: oneshot footer skipped", exc_info=True)
+            return []
 
     def _get_card_client(self) -> Any:
         if self._card_client is None:
@@ -542,14 +660,23 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
             return None
         from ..cardkit import build_cron_card, build_gateway_card
         from ..cardkit.special import parse_cron_delivery
+        from ..config.reader import config_home_scope
 
-        if gate == "cron":
-            title, wrapped_id, body = parse_cron_delivery(content)
-            card = build_cron_card(
-                body, title=title or "Cronjob", job_id=job_id or wrapped_id,
-            )
-        else:
-            card = build_gateway_card(content)
+        # v2.2.0 补丁：静态卡也要读本 profile 的配置（宽度 width_mode / 页脚字段表）。
+        # 出站侧没有 profile runtime scope，不钉 home 会读到 installation root 的
+        # 旧 V1 节 → 宽度回落 600px、footer 走默认表（与流式卡割裂的根因）。
+        with config_home_scope(self._config_home_for_cards()):
+            extra = {
+                "width_mode": getattr(self._card_config, "width_mode", "default"),
+                "footer_elements": self._oneshot_footer_elements(chat_id),
+            }
+            if gate == "cron":
+                title, wrapped_id, body = parse_cron_delivery(content)
+                card = build_cron_card(
+                    body, title=title or "Cronjob", job_id=job_id or wrapped_id, **extra,
+                )
+            else:
+                card = build_gateway_card(content, **extra)
         thread_id = str(meta.get("thread_id") or "").strip()
         reply_anchor = str(reply_to or "").strip()
         # UX-3a（审计，2026-11-09）：reply 失败（消息被删/非法锚点等异常）不再

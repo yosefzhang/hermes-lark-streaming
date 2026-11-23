@@ -5,12 +5,35 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 _logger = logging.getLogger("hermes_lark_streaming")
+
+# 出站/投递侧没有 profile override：hermes core 的注释写明 adapter 的 delivery side
+# "runs after the routed turn scope was reset"，此时 get_hermes_home() 回落到
+# installation root（本机 = 顶层 config.yaml，里面只有 V1 的 hermes_lark_streaming 节），
+# 于是 width_mode 静默回落 default(600px)、footer 吃默认字段表。
+# 适配器在构卡时用这个 contextvar 显式钉住本 profile 的 home，不再依赖环境是否在 scope 内。
+_HOME_HINT: ContextVar[str | None] = ContextVar("hls_config_home_hint", default=None)
+
+
+@contextmanager
+def config_home_scope(home: "str | Path | None"):
+    """临时把配置来源钉死在 *home*（None = 沿用框架解析结果，零副作用）。"""
+    if not home:
+        yield
+        return
+    token = _HOME_HINT.set(str(home))
+    try:
+        yield
+    finally:
+        _HOME_HINT.reset(token)
+
 
 def _get_hermes_config_path() -> Path:
     """动态获取 Hermes 配置文件路径.
@@ -19,7 +42,11 @@ def _get_hermes_config_path() -> Path:
     context-local override 切 profile（set_hermes_home_override 明确声明
     "Deliberately does not mutate os.environ"），只读 HERMES_HOME 环境变量
     会一直是 installation root，读不到 profile 自己的 config.yaml。
+    ``_HOME_HINT`` 优先：出站侧没有 override 时由适配器显式钉住 profile home。
     """
+    hint = _HOME_HINT.get()
+    if hint:
+        return Path(hint) / "config.yaml"
     try:
         from hermes_constants import get_hermes_home
 
