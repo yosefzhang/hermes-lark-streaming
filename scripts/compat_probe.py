@@ -32,6 +32,7 @@ import os
 import subprocess
 import sys
 import traceback
+from collections.abc import MutableMapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,24 +41,39 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 # S4：插件运行时内生依赖的官方表面（生产代码逐一引用过的方法/属性）。
 # 依据：plugin/adapter.py + composer/* 的 super()/builtin_attr 引用清单；
 # 任何一项缺失都意味着该 hermes 版本下插件部分能力失灵。
+#
+# 本地修复（2026-11-17）：移除 send_stream_frame / send_card_to_chat /
+# reply_card_by_id / cardkit_create / cardkit_update / cardkit_stream_element。
+# 这六项不是内置 FeishuAdapter 基类方法，而是插件自身 FeishuClient 的接口；
+# 旧清单把它们误列为"基类必须有"的项目，导致 0.23.2 以后每次探针运行均报
+# S4 失败，但插件实际运行完全正常（误报）。
 SURFACE_CHECKLIST = (
     "send",
     "edit_message",
     "send_clarify",
-    "send_stream_frame",
     "delete_message",
     "handle_message",
     "_handle_message_with_guards",
     "set_message_handler",
     "_CARD_ACTION_ROUTES",
-    "send_card_to_chat",
-    "reply_card_by_id",
-    "cardkit_create",
-    "cardkit_update",
-    "cardkit_stream_element",
 )
 
 _HERMES_VERSION_ATTRS = ("__version__", "VERSION", "version")
+_E2E_REAL_ENV = (
+    "FEISHU_E2E_REAL",
+    "FEISHU_E2E_APP_ID",
+    "FEISHU_E2E_APP_SECRET",
+    "FEISHU_E2E_CHAT_ID",
+    "FEISHU_E2E_OPEN_ID",
+    "FEISHU_E2E_BASE_URL",
+)
+
+
+def _force_mock_e2e(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Remove every real-mode input so ambient credentials cannot send messages."""
+    for name in _E2E_REAL_ENV:
+        env.pop(name, None)
+    return env
 
 
 def _hermes_version() -> str:
@@ -109,6 +125,7 @@ def main() -> int:
     parser.add_argument("--skip-tests", action="store_true", help="跳过 S5 回归测试（调试用）")
     parser.add_argument("--json", dest="json_path", help="结论 JSON 落盘路径（工作流读取）")
     args = parser.parse_args()
+    _force_mock_e2e(os.environ)
 
     hermes_dir = Path(args.hermes_dir).resolve()
     report: dict = {
@@ -135,7 +152,7 @@ def main() -> int:
     if hermes_path not in sys.path:
         sys.path.insert(0, hermes_path)
     try:
-        builtin = importlib.import_module("plugins.platforms.feishu.adapter")
+        importlib.import_module("plugins.platforms.feishu.adapter")
         report["hermes_version"] = _hermes_version()
         _record("S1 hermes 源码导入", True,
                 f"plugins.platforms.feishu.adapter OK（hermes {report['hermes_version']}）")
