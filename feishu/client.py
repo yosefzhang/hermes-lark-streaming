@@ -361,12 +361,20 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("send_card_to_chat: response missing message_id")
 
-    async def reply_card(self, message_id: str, card: dict[str, Any]) -> str:
+    async def reply_card(
+        self, message_id: str, card: dict[str, Any], *, reply_in_thread: bool = False,
+    ) -> str:
         """回复消息，返回 message_id."""
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
-            .request_body(ReplyMessageRequestBody.builder().msg_type("interactive").content(self._dumps(card)).build())
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .msg_type("interactive")
+                .content(self._dumps(card))
+                .reply_in_thread(reply_in_thread)
+                .build()
+            )
             .build()
         )
         resp = await self._client.im.v1.message.areply(request)
@@ -375,7 +383,7 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("reply_card: response missing message_id")
 
-    async def reply_text(self, message_id: str, text: str) -> str:
+    async def reply_text(self, message_id: str, text: str, *, reply_in_thread: bool = False) -> str:
         """回复纯文本消息，返回 message_id."""
         request = (
             ReplyMessageRequest.builder()
@@ -384,6 +392,7 @@ class FeishuClient:
                 ReplyMessageRequestBody.builder()
                 .msg_type("text")
                 .content(self._dumps({"text": text}))
+                .reply_in_thread(reply_in_thread)
                 .build()
             )
             .build()
@@ -394,7 +403,7 @@ class FeishuClient:
             return str(resp.data.message_id)
         raise FeishuAPIError("reply_text: response missing message_id")
 
-    async def reply_card_by_id(self, message_id: str, card_id: str) -> str:
+    async def reply_card_by_id(self, message_id: str, card_id: str, *, reply_in_thread: bool = False) -> str:
         """通过 card_id 回复 CardKit 卡片消息，返回 message_id."""
         request = (
             ReplyMessageRequest.builder()
@@ -403,6 +412,7 @@ class FeishuClient:
                 ReplyMessageRequestBody.builder()
                 .msg_type("interactive")
                 .content(self._dumps({"type": "card", "data": {"card_id": card_id}}))
+                .reply_in_thread(reply_in_thread)
                 .build()
             )
             .build()

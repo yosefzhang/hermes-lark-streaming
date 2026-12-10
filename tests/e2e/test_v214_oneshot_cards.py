@@ -137,6 +137,7 @@ class _FakeClient:
     def __init__(self):
         self.sent_cards: list[dict] = []
         self.replies: list[tuple[str, dict]] = []
+        self.reply_flags: list[bool] = []
         self.fail = False
 
     async def send_card_to_chat(self, chat_id, card):
@@ -145,10 +146,11 @@ class _FakeClient:
         self.sent_cards.append(card)
         return f"om_fake{len(self.sent_cards)}"
 
-    async def reply_card(self, message_id, card):
+    async def reply_card(self, message_id, card, *, reply_in_thread: bool = False):
         if self.fail:
             raise RuntimeError("feishu api down")
         self.replies.append((message_id, card))
+        self.reply_flags.append(reply_in_thread)
         return f"om_fake_reply{len(self.replies)}"
 
 
@@ -205,9 +207,11 @@ class TestOneshotGates:
     async def test_r1_thread_reply(self):
         client, comp = _FakeClient(), _FakeComposer()
         adapter = _bare_adapter(client, comp)
-        meta = {"job_id": "j3", "thread_id": "om_root_msg"}
-        await adapter._send_oneshot_card("oc_c", _WRAPPED, meta, classify_send(_WRAPPED, meta))
+        meta = {"job_id": "j3", "thread_id": "omt_thread_1"}
+        await adapter._send_oneshot_card(
+            "oc_c", _WRAPPED, meta, classify_send(_WRAPPED, meta), reply_to="om_root_msg")
         assert client.replies and client.replies[0][0] == "om_root_msg"
+        assert client.reply_flags == [True]
         assert client.sent_cards == []
 
     async def test_r1_unwrapped_content(self):

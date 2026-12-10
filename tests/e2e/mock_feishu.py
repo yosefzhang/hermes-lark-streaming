@@ -85,16 +85,16 @@ class MockFeishuServer:
         _logger.debug("MockFeishu: cardkit_create → %s", card_id)
         return card_id
 
-    async def reply_card_by_id(self, message_id: str, card_id: str) -> str:
+    async def reply_card_by_id(self, message_id: str, card_id: str, *, reply_in_thread: bool = False) -> str:
         msg_id = f"om_mock_{self._next_msg_id}"
         self._next_msg_id += 1
-        self._call_log.append({"op": "reply_card_by_id", "message_id": message_id, "card_id": card_id, "msg_id": msg_id})
+        self._call_log.append({"op": "reply_card_by_id", "message_id": message_id, "card_id": card_id, "msg_id": msg_id, "reply_in_thread": reply_in_thread})
         return msg_id
 
-    async def reply_card(self, message_id: str, card: dict[str, Any]) -> str:
+    async def reply_card(self, message_id: str, card: dict[str, Any], *, reply_in_thread: bool = False) -> str:
         msg_id = f"om_mock_{self._next_msg_id}"
         self._next_msg_id += 1
-        self._call_log.append({"op": "reply_card", "message_id": message_id, "msg_id": msg_id, "card": card})
+        self._call_log.append({"op": "reply_card", "message_id": message_id, "msg_id": msg_id, "card": card, "reply_in_thread": reply_in_thread})
         return msg_id
 
     async def cardkit_stream_element(

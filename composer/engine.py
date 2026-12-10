@@ -477,19 +477,23 @@ class FrameComposer:
         # 本引擎 _create_card 只看 reply_to 槽位。入口统一回退，建卡时才能以引用发表。
         if not (reply_to or "").strip() and isinstance(metadata, dict):
             reply_to = str(metadata.get("reply_to_message_id") or "").strip() or None
+        # 话题续投：thread_id（omt_）只作布尔信号，锚点仍用 reply_to 的 om_ 消息。
+        in_thread = bool(
+            str(metadata.get("thread_id") or "").strip()
+        ) if isinstance(metadata, dict) else False
         # v2.0.11 P0：同 chat 帧串行化——建卡/定稿的挂起窗口内，后续帧在锁上
         # 排队而非并发进建卡分支；锁内 active_state 复查即双重检查。
         async with self._chat_lock(chat_id):
             self._gc()
             try:
                 if cls.channel == CH_STREAM:
-                    return await self._on_stream(chat_id, content, reply_to=reply_to)
+                    return await self._on_stream(chat_id, content, reply_to=reply_to, in_thread=in_thread)
                 if cls.channel == CH_PROGRESS:
-                    return await self._on_progress(chat_id, cls, reply_to=reply_to)
+                    return await self._on_progress(chat_id, cls, reply_to=reply_to, in_thread=in_thread)
                 if cls.channel == CH_INTERIM:
-                    return await self._on_interim(chat_id, content, cls, reply_to=reply_to)
+                    return await self._on_interim(chat_id, content, cls, reply_to=reply_to, in_thread=in_thread)
                 if cls.channel == CH_FINAL:
-                    return await self._on_final_send(chat_id, content)
+                    return await self._on_final_send(chat_id, content, in_thread=in_thread)
                 return None  # CH_PLAIN → 原生
             except Exception as exc:  # noqa: BLE001 — 降级红线：任何失败走原生
                 self._degrade(chat_id, "send", exc)
@@ -705,6 +709,7 @@ class FrameComposer:
         finalize: bool = False,
         turn_id: str | None = None,
         reply_to: str | None = None,
+        in_thread: bool = False,
     ) -> bool:
         """hermes native streaming 帧（adapter.send_stream_frame 委托入口）.
 
@@ -806,7 +811,9 @@ class FrameComposer:
                     if st is None:
                         # 终帧无活跃卡（上轮已封/状态被清理）：建卡再封——
                         # 快照即终值，内容永不丢红线。
-                        created = await self._create_card(chat_id, answer, reply_to=reply_to)
+                        created = await self._create_card(
+                            chat_id, answer, reply_to=reply_to, in_thread=in_thread,
+                        )
                         if created is None:
                             return False
                         if not created.success:
@@ -826,7 +833,9 @@ class FrameComposer:
                 if st is None:
                     # 种子帧/首内容帧：建卡（暂存行并入首卡面板；answer 空则
                     # 只建骨架不写 answer 元素——_create_card 内已处理）。
-                    created = await self._create_card(chat_id, answer, reply_to=reply_to)
+                    created = await self._create_card(
+                        chat_id, answer, reply_to=reply_to, in_thread=in_thread,
+                    )
                     if created is None:
                         return False
                     if not created.success:
@@ -911,16 +920,20 @@ class FrameComposer:
         # （思考增长/pending→preview 取代）→ 0.2s 尾沿合并单发。
         await self._queue_panel_flush(st, urgent=len(merged) > len(old_lines))
 
-    async def _on_stream(self, chat_id: str, content: str, *, reply_to: str | None = None) -> SendResult | None:
+    async def _on_stream(
+        self, chat_id: str, content: str, *, reply_to: str | None = None, in_thread: bool = False,
+    ) -> SendResult | None:
         st = self.active_state(chat_id)
         if st is None:
-            return await self._create_card(chat_id, content, reply_to=reply_to)
+            return await self._create_card(chat_id, content, reply_to=reply_to, in_thread=in_thread)
         # 已有活跃卡片：hermes 分段发送 → 追加段落
         st.answer_text = (st.answer_text + "\n\n" + content).strip()
         await self._stream_answer(st)
         return SendResult(success=True, message_id=st.card_message_id)
 
-    async def _create_card(self, chat_id: str, content: str, *, reply_to: str | None = None) -> SendResult | None:
+    async def _create_card(
+        self, chat_id: str, content: str, *, reply_to: str | None = None, in_thread: bool = False,
+    ) -> SendResult | None:
         client = self._get_client()
         if client is None:
             return None
@@ -963,7 +976,9 @@ class FrameComposer:
         message_id: str | None = None
         if anchor.startswith("om_"):
             try:
-                message_id = await client.reply_card_by_id(anchor, card_id)
+                message_id = await client.reply_card_by_id(
+                    anchor, card_id, reply_in_thread=in_thread,
+                )
             except Exception as exc:
                 from ..feishu.client import is_definitive_reply_anchor_error
 
@@ -1146,7 +1161,9 @@ class FrameComposer:
         if merged is not None:
             st.pending_status = merged[-_PENDING_STATUS_MAX:]
 
-    async def _on_progress(self, chat_id: str, cls: ClassifyResult, *, reply_to: str | None = None) -> SendResult | None:
+    async def _on_progress(
+        self, chat_id: str, cls: ClassifyResult, *, reply_to: str | None = None, in_thread: bool = False,
+    ) -> SendResult | None:
         st = self.active_state(chat_id)
         raw = (cls.raw_content or "").strip()
         if st is None:
@@ -1165,7 +1182,7 @@ class FrameComposer:
             # 留空待流式。仍不回传 message_id：防网关把返回 id 当作进度气泡
             # anchor 反复 edit（v2.0.1 事故预防）。
             try:
-                created = await self._create_card(chat_id, "", reply_to=reply_to)
+                created = await self._create_card(chat_id, "", reply_to=reply_to, in_thread=in_thread)
                 if created is not None and not created.success:
                     return created
             except Exception:  # 建卡失败维持暂存语义（TTL 兜底），不阻断
@@ -1195,6 +1212,7 @@ class FrameComposer:
 
     async def _on_interim(
         self, chat_id: str, content: str, cls: ClassifyResult, *, reply_to: str | None = None,
+        in_thread: bool = False,
     ) -> SendResult | None:
         st = self.active_state(chat_id)
         text = (content or "").strip()
@@ -1212,7 +1230,7 @@ class FrameComposer:
             # reply_to 形参——官方语义级：commentary 带锚、后台通知不带），
             # 💾/⏳/⚠️ 生命周期通知（无锚）永不建卡——跑马灯红线不动。
             try:
-                await self._create_card(chat_id, "", reply_to=reply_to)
+                await self._create_card(chat_id, "", reply_to=reply_to, in_thread=in_thread)
             except Exception:  # noqa: BLE001 — 建卡失败维持原生直发（内容永不丢）
                 _logger.debug(
                     "composer: commentary early-create failed — native fallback chat=%s",
@@ -1239,7 +1257,9 @@ class FrameComposer:
         await self._queue_panel_flush(st, urgent=len(merged) > old_len)
         return SendResult(success=True, message_id=st.card_message_id)
 
-    async def _on_final_send(self, chat_id: str, content: str) -> SendResult | None:
+    async def _on_final_send(
+        self, chat_id: str, content: str, *, in_thread: bool = False,
+    ) -> SendResult | None:
         previous = self._states.get(chat_id)
         if previous is not None and previous.finalized and not previous.degraded:
             return await self._finalize(previous, content)
@@ -1253,7 +1273,7 @@ class FrameComposer:
             # 建卡失败时仍返回 None（adapter 降级 oneshot/原生，内容永不丢）。
             # cron / 命令 / 后台投递不会到达此分支（被 _send_oneshot_card 更早拦截）。
             try:
-                created = await self._create_card(chat_id, "")
+                created = await self._create_card(chat_id, "", in_thread=in_thread)
                 if created is not None and not created.success:
                     return None
             except Exception:  # noqa: BLE001 — 建卡失败降级 oneshot，内容永不丢

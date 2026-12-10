@@ -276,6 +276,10 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 无显式锚时回退最近入站锚（仅限无 metadata 的回合内帧；
         # cron/notify 等带标记投递不回退，防错锚到旧用户消息）。
         self._inbound_anchor: dict[str, tuple[str, float]] = {}
+        # 话题续投：记录最近入站的 thread_id（omt_），供出站构卡判断
+        # reply_in_thread。飞书 thread_id 只在 source 上，进度/流式帧的
+        # metadata 不一定带；按 chat 缓存 10 分钟，与锚点缓存同生命周期。
+        self._inbound_thread: dict[str, tuple[str, float]] = {}
         # 本地修复：入站事件类型存根（mid → (kind, timestamp)）——final 门据此
         # 区分「普通文本/媒体回合 final」与「斜杠命令 final」。命令回复保持
         # oneshot 静态卡语义；普通回合 final 走 composer turn 卡（reasoning 可折叠）。
@@ -459,6 +463,27 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         return self._card_client
 
     # ── 出站语义层重写 ──────────────────────────────────────────────────
+    def _inbound_thread_id_for(
+        self, chat_id: str, metadata: dict[str, Any] | None,
+    ) -> str:
+        """Resolve whether this send belongs to a Feishu topic thread.
+
+        Prefer metadata["thread_id"] (gateway progress/status metadata);
+        otherwise fall back to the last inbound thread_id for this chat.
+        Background deliveries (job_id/notify/non_conversational) never
+        inherit an old topic thread.
+        """
+        if isinstance(metadata, dict):
+            tid = str(metadata.get("thread_id") or "").strip()
+            if tid:
+                return tid
+            if metadata.get("job_id") or metadata.get("notify") or metadata.get("non_conversational"):
+                return ""
+        cached = getattr(self, "_inbound_thread", {}).get(chat_id)
+        if cached and (time.monotonic() - cached[1]) < 600:
+            return cached[0]
+        return ""
+
     def _resolve_outbound_anchor(
         self, chat_id: str, reply_to: str | None, metadata: dict[str, Any] | None,
     ) -> str | None:
@@ -466,14 +491,19 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
 
         进度/流式通道实测 send(reply_to=None, metadata=None)（anchor-trace
         17:52:55）——metadata.reply_to_message_id 回路覆盖不了进度首帧。
-        与内置飞书"回复触发消息"同语义：无显式锚、且 metadata 为空
-        （回合内帧，非 cron/notify 投递）时，回退最近入站用户消息 ID。
+        与内置飞书"回复触发消息"同语义：无显式锚时，回退最近入站用户消息 ID。
+        话题回合的 metadata 只带 thread_id（omt_）而不带 reply_to_message_id，
+        同样需要回退；cron/notify 等带标记投递不回退，防错锚到旧用户消息。
         10 分钟 TTL 防陈旧锚；om_ 前缀校验防合成 task_id 误锚。
         """
         if (reply_to or "").strip():
             return reply_to
         if metadata:
-            return None
+            if metadata.get("job_id") or metadata.get("notify") or metadata.get("non_conversational"):
+                return None
+            # 话题回合：thread_id 是合法信号，继续回退到最近入站 om_ 锚
+            if not str(metadata.get("thread_id") or "").strip():
+                return None
         # 防御：bare __new__ 构造（旧测试/独立使用）可能无该属性
         cached = getattr(self, "_inbound_anchor", {}).get(chat_id)
         if cached and (time.monotonic() - cached[1]) < 600 and cached[0].startswith("om_"):
@@ -512,6 +542,15 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                                 key=lambda k: self._inbound_anchor[k][1])
                 for k in oldest[: len(oldest) // 2]:
                     self._inbound_anchor.pop(k, None)
+            # 话题续投：同源记录 thread_id（omt_），供进度/流式帧出站判断
+            tid = str(getattr(getattr(event, "source", None), "thread_id", "") or "").strip()
+            if tid:
+                self._inbound_thread[chat_id] = (tid, time.monotonic())
+                if len(self._inbound_thread) > _ANCHOR_CACHE_MAX:
+                    oldest = sorted(self._inbound_thread,
+                                    key=lambda k: self._inbound_thread[k][1])
+                    for k in oldest[: len(oldest) // 2]:
+                        self._inbound_thread.pop(k, None)
         # v2.0.31 页脚 model 会话化：记录本 chat 的 session_key（官方
         # build_session_key 单一事实源；失败不影响入站管线）。
         try:
@@ -589,6 +628,11 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 仅当 send 无显式锚、且 metadata 为空（回合内帧，非 cron/notify 投递）
         # 时回退最近入站用户消息 ID——与内置飞书"回复触发消息"同语义。
         reply_to = self._resolve_outbound_anchor(chat_id, reply_to, metadata)
+        # 话题续投：进度/流式帧的 metadata 可能只带 thread_id，或完全不带；
+        # 用入站缓存补齐，供 oneshot / composer 统一判断 reply_in_thread。
+        thread_id = self._inbound_thread_id_for(chat_id, metadata)
+        if thread_id:
+            metadata = {**(metadata or {}), "thread_id": thread_id}
         # Hermes clarify context is internal prose before the first prompt; do not emit standalone text.
         if _is_unanchored_clarify_context(cls, metadata, self._composer, chat_id, reply_to):
             _logger.debug("feishu-streaming: suppressing pre-clarify context before card")
@@ -720,8 +764,9 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                 )
             else:
                 card = build_gateway_card(content, **extra)
-        thread_id = str(meta.get("thread_id") or "").strip()
+        thread_id = self._inbound_thread_id_for(chat_id, meta)
         reply_anchor = str(reply_to or "").strip()
+        in_thread = bool(thread_id)
         # UX-3a（审计，2026-11-09）：reply 失败（消息被删/非法锚点等异常）不再
         # 上抛弃卡。镜像 composer.engine._create_card 流式路径的生产实证模式
         # （engine.py _create_card：anchor om_ → reply_card_by_id 失败 → 记
@@ -730,28 +775,11 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
         # 异常仅记日志、message_id 置空，统一落下方直发位。直发再失败才上抛
         # （send() 捕获回落原生路径，降级红线不变）。
         message_id: str | None = None
-        if thread_id.startswith("om_"):
-            # 话题/线程续投：官方 thread_id 在飞书即 root 消息 id → 线程内回复卡
+        if reply_anchor.startswith("om_"):
             try:
-                message_id = await client.reply_card(thread_id, card)
-            except Exception as exc:
-                from ..composer.engine import SendResult
-                from ..feishu.client import is_definitive_reply_anchor_error
-
-                if not is_definitive_reply_anchor_error(exc):
-                    return SendResult(
-                        success=False,
-                        error=f"oneshot thread reply outcome unknown: {exc}",
-                        retryable=False,
-                    )
-                _logger.warning(
-                    "feishu-streaming: oneshot reply card failed (thread anchor=%s) "
-                    "— fallback to direct send",
-                    thread_id[:20], exc_info=True,
+                message_id = await client.reply_card(
+                    reply_anchor, card, reply_in_thread=in_thread,
                 )
-        elif reply_anchor.startswith("om_"):
-            try:
-                message_id = await client.reply_card(reply_anchor, card)
             except Exception as exc:
                 from ..composer.engine import SendResult
                 from ..feishu.client import is_definitive_reply_anchor_error
@@ -839,6 +867,8 @@ class FeishuStreamingAdapter(_FeishuAdapter):  # type: ignore[misc,valid-type]
                 # v2.0.22：种子帧锚点（官方契约种子帧带 reply_to）→ 建卡引用
                 # 触发消息（用户验收：卡片回复没引用是哪条消息）。
                 reply_to=(reply_to or "").strip() or None,
+                # 话题续投：native 帧不带 metadata，用入站 thread_id 缓存补。
+                in_thread=bool(self._inbound_thread_id_for(chat, None)),
             )
         except Exception:  # 降级红线：native 帧失败回落（BLE 未启用，noqa 触发 RUF100）
             _logger.warning(

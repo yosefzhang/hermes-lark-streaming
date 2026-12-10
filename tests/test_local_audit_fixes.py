@@ -44,7 +44,7 @@ class _TurnFakeClient:
     async def send_card_by_id_to_chat(self, chat_id, card_id):
         return "om_v236"
 
-    async def reply_card_by_id(self, anchor, card_id):
+    async def reply_card_by_id(self, anchor, card_id, *, reply_in_thread: bool = False):
         return "om_v236"
 
     async def cardkit_stream_element(self, card_id, element_id, content, *, sequence=0):
@@ -119,7 +119,7 @@ class _OneshotFakeClient:
         self.sent_cards.append(card)
         return "om_oneshot"
 
-    async def reply_card(self, anchor, card):
+    async def reply_card(self, anchor, card, *, reply_in_thread: bool = False):
         self.sent_cards.append(card)
         return "om_oneshot"
 

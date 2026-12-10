@@ -22,7 +22,7 @@ class _FakeClient:
         self.sent.append(chat_id)
         return "om_direct"
 
-    async def reply_card_by_id(self, anchor, card_id):
+    async def reply_card_by_id(self, anchor, card_id, *, reply_in_thread: bool = False):
         self.replies.append((anchor, card_id))
         return "om_reply"
 

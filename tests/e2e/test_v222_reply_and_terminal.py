@@ -35,13 +35,15 @@ class _ReplyAwareClient(_FullClient):
     def __init__(self):
         super().__init__()
         self.reply_calls: list[tuple[str, str]] = []
+        self.reply_flags: list[bool] = []
         self.direct_calls: list[tuple[str, str]] = []
         self.reply_fail = False
 
-    async def reply_card_by_id(self, message_id, card_id):
+    async def reply_card_by_id(self, message_id, card_id, *, reply_in_thread: bool = False):
         if self.reply_fail:
             raise FeishuAPIError("reply API: anchor message not found", MSG_NOT_FOUND)
         self.reply_calls.append((str(message_id), str(card_id)))
+        self.reply_flags.append(reply_in_thread)
         return f"om_reply_{card_id}"
 
     async def send_card_by_id_to_chat(self, chat_id, card_id):
@@ -78,6 +80,21 @@ class TestReplyAnchorSend:
         assert r is not None and r.success
         assert client.reply_calls == [("om_anchor_msg_1", client._n and "1")]
         assert client.direct_calls == []
+
+    async def test_topic_metadata_sets_reply_in_thread(self):
+        """thread_id（omt_）只作布尔信号 → reply_card_by_id(reply_in_thread=True)."""
+        client = _ReplyAwareClient()
+        comp = _make_composer(client)
+        r = await comp.handle_send(
+            "ch1", "你好", "om_anchor_msg_1",
+            {"expect_edits": True, "thread_id": "omt_topic_1"},
+            __import__(
+                "hermes_lark_streaming.composer.classify", fromlist=["ClassifyResult"]
+            ).ClassifyResult("stream", kind="answer", raw_content="你好", meta={}),
+        )
+        assert r is not None and r.success
+        assert client.reply_calls and client.reply_calls[0][0] == "om_anchor_msg_1"
+        assert client.reply_flags == [True]
 
     async def test_non_om_anchor_direct_send(self):
         """cron/后台合成 task_id（非 om_）→ reply API 必败（V1 issue #18-3）

@@ -236,10 +236,12 @@ class _ReplyFailClient:
 
     def __init__(self):
         self.reply_attempts: list[str] = []
+        self.reply_flags: list[bool] = []
         self.sent_cards: list[tuple[str, dict]] = []
 
-    async def reply_card(self, message_id, card):
+    async def reply_card(self, message_id, card, *, reply_in_thread: bool = False):
         self.reply_attempts.append(message_id)
+        self.reply_flags.append(reply_in_thread)
         raise FeishuAPIError("im:message not found (deleted anchor)", MSG_NOT_FOUND)
 
     async def send_card_to_chat(self, chat_id, card):
@@ -265,19 +267,32 @@ def _bare_adapter(client):
 
 class TestUx3aOneshotReplyFallback:
     async def test_thread_anchor_reply_failure_falls_to_direct_send(self):
-        """thread_id om_ 锚 reply 失败 → 记日志 + 直发群（卡不弃、内容不丢）."""
+        """thread_id 只作布尔信号；anchor 用 om_ 消息，reply 失败 → 直发群."""
         client = _ReplyFailClient()
         adapter = _bare_adapter(client)
-        meta = {"job_id": "j-ux3a", "thread_id": "om_root_msg"}
+        meta = {"job_id": "j-ux3a", "thread_id": "omt_thread_1"}
         cls = classify_send(_WRAPPED, meta)
-        result = await adapter._send_oneshot_card("oc_chat", _WRAPPED, meta, cls)
+        result = await adapter._send_oneshot_card(
+            "oc_chat", _WRAPPED, meta, cls, reply_to="om_root_msg")
         assert client.reply_attempts == ["om_root_msg"], "必须先尝试 reply"
+        assert client.reply_flags == [True], "话题内 reply 必须带 reply_in_thread"
         assert len(client.sent_cards) == 1, "reply 失败后必须直发同卡"
         chat_id, card = client.sent_cards[0]
         assert chat_id == "oc_chat"
         assert card["body"]["elements"][0]["text"]["content"] == "**daily-morning-news-830**"
         assert result.success is True
         assert result.message_id == "om_direct1"
+
+    async def test_thread_id_is_not_an_anchor(self):
+        """thread_id（omt_）不能当 reply 锚点；无 om_ 锚点 → 直接直发."""
+        client = _ReplyFailClient()
+        adapter = _bare_adapter(client)
+        meta = {"job_id": "j-ux3b", "thread_id": "omt_thread_1"}
+        result = await adapter._send_oneshot_card(
+            "oc_chat", _WRAPPED, meta, classify_send(_WRAPPED, meta))
+        assert client.reply_attempts == []
+        assert len(client.sent_cards) == 1
+        assert result.success is True
 
     async def test_reply_to_anchor_reply_failure_falls_to_direct_send(self):
         """reply_to om_ 消息锚 reply 失败 → 同款直发兜底."""
@@ -352,3 +367,39 @@ class TestUx3bCronChunkCap:
         assert footer["tag"] == "div" and "job_id: j1" in footer["text"]["content"]
         marker = card["body"]["elements"][-2]
         assert marker["content"] == "…(truncated)"
+
+
+class TestTopicAnchorFallback:
+    """话题续投：thread_id 只作布尔信号；锚点回退仍须是 om_ 消息."""
+
+    def test_topic_metadata_uses_cached_inbound_anchor(self):
+        import time
+
+        adapter = _bare_adapter(_ReplyFailClient())
+        adapter._inbound_anchor = {"oc_chat": ("om_user_msg", time.monotonic())}
+        adapter._inbound_thread = {}
+        assert adapter._resolve_outbound_anchor(
+            "oc_chat", None, {"thread_id": "omt_topic"},
+        ) == "om_user_msg"
+
+    def test_background_metadata_never_uses_cached_anchor(self):
+        import time
+
+        adapter = _bare_adapter(_ReplyFailClient())
+        adapter._inbound_anchor = {"oc_chat": ("om_user_msg", time.monotonic())}
+        adapter._inbound_thread = {}
+        assert adapter._resolve_outbound_anchor(
+            "oc_chat", None, {"job_id": "j1", "thread_id": "omt_topic"},
+        ) is None
+
+    def test_thread_flag_prefers_metadata_then_cache(self):
+        import time
+
+        adapter = _bare_adapter(_ReplyFailClient())
+        adapter._inbound_thread = {}
+        assert adapter._inbound_thread_id_for(
+            "oc_chat", {"thread_id": "omt_meta"},
+        ) == "omt_meta"
+        assert adapter._inbound_thread_id_for("oc_chat", {"job_id": "j1"}) == ""
+        adapter._inbound_thread = {"oc_chat": ("omt_cached", time.monotonic())}
+        assert adapter._inbound_thread_id_for("oc_chat", None) == "omt_cached"

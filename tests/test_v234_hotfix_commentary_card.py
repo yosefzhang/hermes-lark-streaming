@@ -45,7 +45,7 @@ class _FakeClient:
         self.cards[cid] = {"card": card, "seq": 0}
         return cid
 
-    async def reply_card_by_id(self, anchor, card_id):
+    async def reply_card_by_id(self, anchor, card_id, *, reply_in_thread: bool = False):
         self.replies.append(anchor)
         return f"om_r{card_id}"
 
