@@ -172,11 +172,20 @@ async def send_clarify_card(
         _clarify_timestamps[clarify_id] = time.time()
 
     reply_to: str | None = None
+    in_thread = False
     if metadata and isinstance(metadata, dict):
         reply_to = metadata.get("reply_to") or metadata.get("message_id")
+        in_thread = bool(str(metadata.get("thread_id") or "").strip())
+    if not in_thread:
+        resolver = getattr(adapter, "_inbound_thread_id_for", None)
+        if callable(resolver):
+            try:
+                in_thread = bool(resolver(chat_id, metadata))
+            except Exception:  # noqa: BLE001 — 线程判断失败不阻断 clarify 发送
+                in_thread = False
 
     if reply_to:
-        card_msg_id = await client.reply_card(reply_to, card)
+        card_msg_id = await client.reply_card(reply_to, card, reply_in_thread=in_thread)
     else:
         card_msg_id = await client.send_card_to_chat(chat_id, card)
 

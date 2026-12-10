@@ -200,6 +200,29 @@ class TestClarifySendPath:
         finally:
             self._cleanup_clarify(clarify_mod, cid)
 
+    async def test_send_clarify_card_reply_in_thread(self, runner):
+        """metadata 带 thread_id → reply_card 必须带 reply_in_thread=True."""
+        from hermes_lark_streaming.plugin import clarify as clarify_mod
+
+        cid = "e2e_clarify_thread_001"
+        try:
+            result = await clarify_mod.send_clarify_card(
+                adapter=_StubAdapter(), client=runner.client, chat_id=runner.chat_id,
+                question="E2E：话题内澄清",
+                choices=["A", "B"],
+                clarify_id=cid,
+                metadata={"reply_to": "om_anchor_001", "thread_id": "omt_topic_001"},
+            )
+            assert result is None or bool(getattr(result, "success", False))
+
+            if not runner.is_real_mode:
+                calls = [c for c in runner.mock_server.call_log if c["op"] == "reply_card"]
+                assert calls and calls[-1]["reply_in_thread"] is True
+                assert runner.get_call_count("send_card_to_chat") == 0
+            assert clarify_mod._clarify_card_msg_ids.get(cid)
+        finally:
+            self._cleanup_clarify(clarify_mod, cid)
+
     async def test_send_clarify_card_normalizes_dict_repr_choices(self, runner):
         """生产 bug 场景走完整发送路径：dict-repr choices 归一化后入卡."""
         from hermes_lark_streaming.plugin import clarify as clarify_mod
