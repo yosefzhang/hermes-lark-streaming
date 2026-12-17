@@ -156,6 +156,9 @@ class CardTurnState:
     # reasoning 前插会改写 answer_text → 与基线不等 → patch 照发（自然失效）。
     # 从未流过（None/空）→ 恒不跳过。
     last_streamed_answer: str = ""
+    # v2.3.1：含表 answer 已在定稿时拆成「文本 + 原生 table」元素（batch_update
+    # 落卡）——防二次定稿/seal 重跑时重复转换、重复插入元素。
+    answer_tables_finalized: bool = False
     # ── OPT-5（性能审计）：流式 markdown 卫生化缓存。answer 用单槽精确串缓存
     # （键=原文串 == 比对——native 帧每帧把 answer_text 重绑为内容相等的新
     # str 对象，is 键在 interim tick 上逐帧 miss；见 cards.md_hygiene_cached）；

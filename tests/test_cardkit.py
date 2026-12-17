@@ -475,9 +475,13 @@ class TestBuildCronCard:
     def test_table_content_preserved(self) -> None:
         from hermes_lark_streaming.cardkit import build_cron_card
 
+        # v2.3.1：markdown 表格转原生 table 组件（列宽可控）
         content = "| A | B |\n|---|---|\n| 1 | 2 |"
         card = build_cron_card(content)
-        assert "| A | B |" in card["body"]["elements"][0]["content"]
+        table_el = card["body"]["elements"][0]
+        assert table_el["tag"] == "table"
+        assert [c["display_name"] for c in table_el["columns"]] == ["A", "B"]
+        assert table_el["rows"] == [{"c0": "1", "c1": "2"}]
 
     def test_many_tables_triggers_downgrade(self) -> None:
         from hermes_lark_streaming.cardkit import build_cron_card

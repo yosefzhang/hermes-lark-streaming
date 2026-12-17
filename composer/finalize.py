@@ -380,19 +380,49 @@ async def finalize_card(
     # answer_text → 与基线不等 → patch 照发（基线自然失效）。
     answer_text = state.answer_text or ""
     last_streamed = getattr(state, "last_streamed_answer", None) or ""
-    if answer_text.strip() and answer_text != last_streamed:
+    tables_done = bool(getattr(state, "answer_tables_finalized", False))
+    if answer_text.strip() and not tables_done:
         # OPT-5：终值与流式期同一卫生化视图（同缓存），定稿不回退样式。
-        # 不 chunk/split（终值是单元素全量语义，同 _stream_answer）。
         answer_view = _md_stream_view(answer_text, state)
-        await call_with_seq_recovery(
-            state,
-            lambda seq: client.cardkit_stream_element(
-                state.card_id, answer_element_id, answer_view, sequence=seq),
-            what="finalize:answer",
-            reopen=reopen,
-        )
-        # OPT-4：patch 成功即刷新基线（seal 复用本函数时同样受益）。
-        state.last_streamed_answer = answer_text
+        # v2.3.1：含表 answer 定稿时拆成「文本 + 原生 table 元素」——
+        # markdown 表格列宽不可控（长路径列被挤窄/强折行），原生 table 可按内容
+        # 宽度百分比分列宽。无表/超 5 张/承载失败 → 走原 stream_element 路径。
+        actions = None
+        try:
+            from ..cardkit.table import finalize_table_actions
+
+            actions = finalize_table_actions(answer_view, answer_element_id)
+        except Exception:  # noqa: BLE001 — 准备失败退回 markdown 终值 patch
+            _logger.warning(
+                "composer: table finalize prep failed (fallback markdown) card=%s",
+                str(state.card_id)[:12], exc_info=True,
+            )
+        if actions:
+            try:
+                # line 370 已 +1：本次 batch_update 直接消费该新 sequence。
+                await client.cardkit_batch_update(
+                    state.card_id, actions, sequence=state.seq,
+                )
+            except Exception:  # noqa: BLE001 — 失败退回 markdown 单元素，内容不丢
+                _logger.warning(
+                    "composer: table finalize failed (fallback markdown) card=%s",
+                    str(state.card_id)[:12], exc_info=True,
+                )
+                actions = None
+            else:
+                state.last_streamed_answer = answer_text
+                state.answer_tables_finalized = True
+        if actions is None and answer_text != last_streamed:
+            # 不 chunk/split（终值是单元素全量语义，同 _stream_answer）。
+            await call_with_seq_recovery(
+                state,
+                lambda seq: client.cardkit_stream_element(
+                    state.card_id, answer_element_id, answer_view, sequence=seq),
+                what="finalize:answer",
+                reopen=reopen,
+            )
+            # OPT-4：patch 成功即刷新基线（seal 复用本函数时同样受益）。
+            state.last_streamed_answer = answer_text
     try:
         await _seal_footer(
             client, state,

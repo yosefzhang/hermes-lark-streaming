@@ -15,6 +15,7 @@ from .md import (
     _split_long_text,
     optimize_markdown_style,
 )
+from .table import content_elements as _table_content_elements
 
 __all__ = [
     'build_cron_card',
@@ -162,6 +163,27 @@ def _cron_title_row(title: str) -> dict[str, Any]:
     }
 
 
+def _content_elements(content: str, *, table_limit: int) -> list[dict]:
+    """静态卡正文 → 卡片元素列表（v2.3.1 原生表格）。
+
+    含 1..table_limit 张 markdown 表 → 文本块 + 原生 ``table`` 元素按原位置混排
+    （列宽按内容宽度百分比分配，见 cardkit/table.py）；0 张 / 超限 / 转换失败 →
+    原 markdown 路径（_downgrade_tables + _split_long_text，输出不变）。
+    """
+    styled = optimize_markdown_style(content)
+    rich = _table_content_elements(
+        styled, max_tables=table_limit, chunk_text=_split_long_text
+    )
+    if rich is not None:
+        return rich
+    legacy = _downgrade_tables(styled, limit=table_limit)
+    return [
+        {"tag": "markdown", "content": chunk}
+        for chunk in _split_long_text(legacy)
+        if chunk.strip()
+    ]
+
+
 def build_cron_card(
     content: str,
     *,
@@ -198,11 +220,7 @@ def build_cron_card(
             summary = content[:120].replace("\n", " ").replace("```", "").strip()
             if summary:
                 card["config"]["summary"] = {"content": summary}
-        chunks = [
-            chunk
-            for chunk in _split_long_text(_downgrade_tables(optimize_markdown_style(content), limit=_MAX_CRON_TABLES))
-            if chunk.strip()
-        ]
+        chunks = _content_elements(content, table_limit=_MAX_CRON_TABLES)
         # UX-3b：超上限截尾不截头——块序即正文阅读序，保最前 10 块。
         truncated = False
         if len(chunks) > _CRON_MAX_CHUNKS:
@@ -210,7 +228,7 @@ def build_cron_card(
             truncated = True
         if chunks and title.strip():
             card["body"]["elements"].append({"tag": "hr"})
-        card["body"]["elements"].extend({"tag": "markdown", "content": chunk} for chunk in chunks)
+        card["body"]["elements"].extend(chunks)
         if truncated:
             en_marker, zh_marker = _T["cron_truncated"]
             card["body"]["elements"].append({
@@ -264,9 +282,7 @@ def build_gateway_card(
         })
 
     if content.strip():
-        for chunk in _split_long_text(_downgrade_tables(optimize_markdown_style(content), limit=_MAX_CRON_TABLES)):
-            if chunk.strip():
-                elements.append({"tag": "markdown", "content": chunk})
+        elements.extend(_content_elements(content, table_limit=_MAX_CRON_TABLES))
 
     card: dict[str, Any] = {
         "schema": "2.0",

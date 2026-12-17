@@ -1,5 +1,15 @@
 # 更新日志
 
+## v2.3.1（2026-12-17）
+
+| 类型 | 变更 |
+|------|------|
+| 新增 | markdown 表格 → 飞书原生 `table` 组件（`cardkit/table.py`）：列宽按各列最大显示宽度（中文 2 / 英文 1）换算百分比（clamp 10%–55%、总和 100%），`row_height` auto/low、`page_size` ≤10、表头灰底加粗、≥4 列冻结首列、列内含 markdown 标记时用 `lark_md`。原生 table 列宽可控——长路径列不再把短列挤窄、不再强折行。 |
+| 静态卡 | `build_cron_card` / `build_gateway_card`（`cardkit/special.py`）：正文按「文本块 / 表格块」切分混排；≤5 张表走原生 table，0 张 / 超 5 张 / 任一表不可转换（>8 列、>100 行）回退原 markdown 路径（`_downgrade_tables` 输出不变）。飞书硬限：单卡 ≤5 个原生表格，>5 时整卡所有表格被退化为 markdown 文本，故不做「前 5 个原生」。 |
+| 流式卡 | `composer/finalize.py` 定稿：answer 含表时 `cardkit_batch_update` 拆元素——answer 元素 `partial_update_element` 缩为第一段文字，其余文本/表格 `add_elements insert_after` 挂回。无表保持原 `cardkit_stream_element` 单元素路径；转换或承载失败回退 markdown（内容不丢）；`state.answer_tables_finalized` 保证重复定稿幂等。 |
+| 说明 | 飞书 table 的 `columns[].width` 仅支持 `auto` / `Npx`(80–600) / `N%`(1–100)，**没有 `weighted`**（`weight` 是 `column_set` 的 `column` 字段，不可混用）。 |
+| 验证 | `pytest tests` 1067 passed（+34 表格/定稿回归）；真飞书两张卡直发成功：静态卡 `build_gateway_card` 混排（markdown + table + markdown）与 CardKit 流式卡定稿 `batch_update`（partial_update_element + add_elements）均成功落卡。 |
+
 ## v2.3.0（2026-11-22）
 
 | 类型 | 变更 |
